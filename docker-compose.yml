@@ -1,0 +1,50 @@
+name: preview-platform
+
+# The whole platform runs in ONE container but as FOUR separate OS processes:
+#
+#   supervisor  (PID 1)  keeps them alive, restarts the manager on request
+#   runner      spawns preview HTTP servers (never restarted)
+#   manager     expiry + reclamation       <-- the "management process"
+#   web         demo page + JSON API
+#   foreign     demo helper that can steal a port
+#
+# Restarting the manager must not touch running previews.  The previews are
+# children of `runner` in their own sessions, so they survive a manager
+# restart with the same port and the same `expires_at`.  Two ways to do it:
+#   docker compose exec preview-platform python -I /app/ctl.py restart-manager
+#   the "重启管理进程" button on the page (same control socket).
+#
+# Preview ports are published on the host so the links in the page work.  Set
+# PREVIEW_PUBLIC_HOST if Docker is not on localhost (e.g. a remote CI box).
+
+services:
+  platform:
+    build: .
+    image: preview-platform:local
+    container_name: preview-platform
+    restart: unless-stopped
+    init: true
+    environment:
+      PREVIEW_PUBLIC_HOST: ${PREVIEW_PUBLIC_HOST:-localhost}
+      PREVIEW_ENABLE_DEMO_TOOLS: ${PREVIEW_ENABLE_DEMO_TOOLS:-1}
+      PREVIEW_FOREIGN_CONTROL_URL: http://127.0.0.1:18080
+      PREVIEW_PORT_MIN: ${PREVIEW_PORT_MIN:-20000}
+      PREVIEW_PORT_MAX: ${PREVIEW_PORT_MAX:-20099}
+      PREVIEW_DEFAULT_TTL: ${PREVIEW_DEFAULT_TTL:-900}
+    ports:
+      - "8080:8080"
+      # A 100-port block, published one-to-one so preview URLs work from the
+      # host.  Keep it in sync with PREVIEW_PORT_MIN/MAX above.
+      - "20000-20099:20000-20099"
+    volumes:
+      - preview-data:/data
+    healthcheck:
+      test: ["CMD", "python", "-c",
+             "import urllib.request;urllib.request.urlopen('http://127.0.0.1:8080/healthz',timeout=2)"]
+      interval: 10s
+      timeout: 3s
+      retries: 5
+      start_period: 5s
+
+volumes:
+  preview-data:

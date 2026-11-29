@@ -1,0 +1,7 @@
+.git
+tests
+__pycache__
+*.pyc
+*.pyo
+README.md
+docker-compose.yml
