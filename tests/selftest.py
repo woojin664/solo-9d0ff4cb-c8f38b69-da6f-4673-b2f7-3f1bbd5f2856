@@ -341,6 +341,295 @@ def test_start_failure_recycled():
         p.shutdown()
 
 
+def test_startup_error_shown_in_original_request():
+    """A sample that exits at startup: the create request itself must return
+    the error it printed, not "unknown child"."""
+    p = harness.Platform()
+    try:
+        p.start()
+        pv = p.create(ttl=60, label="fails-loudly", fail_mode="error")
+        assert pv["state"] in ("stopping", "terminating", "exited"), pv
+        assert pv["reason"] == "start-failed", pv
+        assert "demo startup error" in pv["start_error"], pv
+        assert "unknown child" not in pv["detail"], pv
+        assert "code 3" not in pv["detail"] or "demo startup error" in pv["detail"], pv
+        # The manager finishes the reclamation and the error stays visible.
+        done = p.preview_until(pv["id"], lambda x: x["state"] == "exited",
+                               what="failed start reclaimed")
+        assert "demo startup error" in done["start_error"], done
+        assert harness.wait_free(pv["port"])
+        return "startup error line returned with the create request and kept"
+    finally:
+        p.shutdown()
+
+
+def test_startup_exit_code_shown_when_no_error_line():
+    """A sample that dies silently is reported with its actual exit code."""
+    p = harness.Platform()
+    try:
+        p.start()
+        pv = p.create(ttl=60, label="silent-exit", fail_mode="exit7")
+        assert pv["reason"] == "start-failed", pv
+        assert "exited with code 7" in pv["start_error"], pv
+        assert "unknown child" not in pv["detail"], pv
+        p.preview_until(pv["id"], lambda x: x["state"] == "exited",
+                        what="silent failure reclaimed")
+        return "silent startup exit reported as exit code 7"
+    finally:
+        p.shutdown()
+
+
+def test_startup_signal_shown_when_no_error_line():
+    """A sample killed by a signal before ready is reported with the signal."""
+    p = harness.Platform()
+    try:
+        p.start()
+        pv = p.create(ttl=60, label="killed-at-start", fail_mode="sigterm")
+        assert pv["reason"] == "start-failed", pv
+        assert "SIGTERM" in pv["start_error"], pv
+        return "startup death by signal reported as SIGTERM (signal 15)"
+    finally:
+        p.shutdown()
+
+
+def test_start_timeout_is_reported_and_reclaimed():
+    """A sample that never gets ready: the create request times out with a
+    clear message and the manager reaps the still-running process."""
+    p = harness.Platform()
+    try:
+        p.start()
+        started = time.time()
+        pv = p.create(ttl=60, label="never-ready", fail_mode="slow")
+        elapsed = time.time() - started
+        assert pv["reason"] == "start-failed", pv
+        assert "timeout" in pv["start_error"], pv
+        assert elapsed < 15, elapsed
+        assert harness.pid_exists(pv["pid"]), "slow sample was reaped too early"
+        done = p.preview_until(pv["id"], lambda x: x["state"] == "exited",
+                               timeout=40, what="timed-out start reclaimed")
+        assert not harness.pid_exists(done["pid"]), "timed-out process left behind"
+        assert harness.wait_free(pv["port"])
+        return f"timeout reported after {elapsed:.1f}s; process reaped, port freed"
+    finally:
+        p.shutdown()
+
+
+def test_other_previews_created_while_one_is_starting():
+    """Waiting for one sample must not block creating another preview."""
+    p = harness.Platform()
+    try:
+        p.start()
+        import threading
+        started = {}
+        t = threading.Thread(
+            target=lambda: started.update(
+                slow=p.create(ttl=60, label="slow-one", fail_mode="slow")))
+        t.start()
+        time.sleep(0.5)
+        t0 = time.time()
+        fast = p.create(ttl=60, label="fast-one")
+        elapsed = time.time() - t0
+        assert fast["state"] == "running", fast
+        assert elapsed < 3, f"second create waited for the slow start ({elapsed:.1f}s)"
+        t.join(30)
+        assert started.get("slow", {}).get("reason") == "start-failed", started
+        # And the failed slow start did not leak a port claim.
+        p.preview_until(started["slow"]["id"], lambda x: x["state"] == "exited",
+                        timeout=40, what="slow failure reclaimed")
+        return f"second preview ready in {elapsed:.2f}s while the first was starting"
+    finally:
+        p.shutdown()
+
+
+def test_abandoned_start_result_is_reaped_and_forgotten():
+    """When the web gives up on READY, the runner must still reap the child
+    and must not keep its result for ever."""
+    lo, hi = harness.free_port_range(1)
+    # A runner-only harness: we talk the protocol directly, as the web does.
+    import json as _json
+    import socket as _socket
+    import tempfile as _tempfile
+    root = _tempfile.mkdtemp(prefix="preview-runner-")
+    data = os.path.join(root, "data")
+    os.makedirs(data)
+    env = dict(os.environ, PREVIEW_DATA_DIR=data,
+               PREVIEW_PORT_MIN=str(lo), PREVIEW_PORT_MAX=str(hi),
+               PREVIEW_RUNNER_START_TIMEOUT="3",
+               PREVIEW_START_RESULT_TTL="2",
+               PREVIEW_ENABLE_DEMO_TOOLS="1", PYTHONUNBUFFERED="1")
+    proc = subprocess.Popen(
+        [sys.executable, "-I", os.path.join(harness.APP, "runner.py")],
+        env=env, cwd=harness.APP, stdout=subprocess.DEVNULL,
+        stderr=subprocess.DEVNULL)
+    sock_path = os.path.join(data, "runner.sock")
+    try:
+        deadline = time.time() + 10
+        while not os.path.exists(sock_path) and time.time() < deadline:
+            time.sleep(0.05)
+
+        def call(cmd, **args):
+            s = _socket.socket(_socket.AF_UNIX, _socket.SOCK_STREAM)
+            s.settimeout(20)
+            try:
+                s.connect(sock_path)
+                s.sendall((_json.dumps({"cmd": cmd, "args": args}) + "\n").encode())
+                buf = b""
+                while not buf.endswith(b"\n"):
+                    chunk = s.recv(65536)
+                    if not chunk:
+                        break
+                    buf += chunk
+                return _json.loads(buf)
+            finally:
+                s.close()
+
+        started = call("START", port=lo, token="t", expires_at=time.time() + 60,
+                       ttl=60, label="abandon", instance_id=1, fail_mode="slow")
+        assert started.get("ok"), started
+        pid = started["pid"]
+        assert call("PING").get("running") == 1, call("PING")
+        # The web abandons the wait without ever asking READY.
+        assert call("FORGET", pid=pid)["ok"]
+        os.kill(pid, signal.SIGKILL)
+        # The runner must reap it (no zombie) even though nobody collected.
+        deadline = time.time() + 5
+        while time.time() < deadline and harness.pid_exists(pid):
+            time.sleep(0.1)
+        assert not harness.pid_exists(pid), "abandoned child was not reaped"
+        # It must also not be remembered as a pending start result.
+        assert call("PING").get("pending_results") == 0, "result was not forgotten"
+        return "abandoned start reaped, result dropped"
+    finally:
+        proc.terminate()
+        try:
+            proc.wait(10)
+        except subprocess.TimeoutExpired:
+            proc.kill()
+        import shutil
+        shutil.rmtree(root, ignore_errors=True)
+
+
+def _runner_platform(port_count=1, extra_env=None):
+    """Start only the runner, in its own data dir, and return (proc, call, root)."""
+    import json as _json
+    import shutil
+    import socket as _socket
+    import tempfile as _tempfile
+    lo, hi = harness.free_port_range(port_count)
+    root = _tempfile.mkdtemp(prefix="preview-runner-")
+    data = os.path.join(root, "data")
+    os.makedirs(data)
+    env = dict(os.environ, PREVIEW_DATA_DIR=data,
+               PREVIEW_PORT_MIN=str(lo), PREVIEW_PORT_MAX=str(hi),
+               PREVIEW_RUNNER_START_TIMEOUT="3",
+               PREVIEW_START_RESULT_TTL="8",
+               PREVIEW_ENABLE_DEMO_TOOLS="1", PYTHONUNBUFFERED="1")
+    env.update(extra_env or {})
+    proc = subprocess.Popen(
+        [sys.executable, "-I", os.path.join(harness.APP, "runner.py")],
+        env=env, cwd=harness.APP, stdout=subprocess.DEVNULL,
+        stderr=subprocess.DEVNULL)
+    sock_path = os.path.join(data, "runner.sock")
+    deadline = time.time() + 10
+    while not os.path.exists(sock_path) and time.time() < deadline:
+        time.sleep(0.05)
+
+    def call(cmd, **args):
+        s = _socket.socket(_socket.AF_UNIX, _socket.SOCK_STREAM)
+        s.settimeout(20)
+        try:
+            s.connect(sock_path)
+            s.sendall((_json.dumps({"cmd": cmd, "args": args}) + "\n").encode())
+            buf = b""
+            while not buf.endswith(b"\n"):
+                chunk = s.recv(65536)
+                if not chunk:
+                    break
+                buf += chunk
+            return _json.loads(buf)
+        finally:
+            s.close()
+
+    def cleanup():
+        proc.terminate()
+        try:
+            proc.wait(10)
+        except subprocess.TimeoutExpired:
+            proc.kill()
+        shutil.rmtree(root, ignore_errors=True)
+
+    return lo, call, cleanup
+
+
+def test_early_exit_result_survives_collection_delay():
+    """The exact race: the sample exits *before* READY is asked.
+
+    The old runner dropped the child on SIGCHLD, so READY answered
+    "unknown child" and the real error / exit status was lost.  Whatever the
+    delay, the collected result must still describe the real exit.
+    """
+    lo, call, cleanup = _runner_platform()
+    try:
+        cases = [("error", "demo startup error"),
+                 ("exit7", "exited with code 7"),
+                 ("sigterm", "SIGTERM")]
+        seen = []
+        for i, (mode, expect) in enumerate(cases):
+            started = call("START", port=lo, token="t",
+                           expires_at=time.time() + 60, ttl=60,
+                           label=f"late-{mode}", instance_id=i + 1,
+                           fail_mode=mode)
+            assert started.get("ok"), started
+            pid = started["pid"]
+            # Let the SIGCHLD-level reaping, if any, happen before READY.
+            deadline = time.time() + 5
+            while time.time() < deadline and harness.pid_exists(pid):
+                time.sleep(0.05)
+            assert not harness.pid_exists(pid), f"{mode}: sample did not exit"
+            time.sleep(0.5)
+            reply = call("READY", pid=pid)
+            assert not reply.get("ok"), (mode, reply)
+            assert "unknown child" not in reply.get("error", ""), (mode, reply)
+            assert expect in reply.get("error", ""), (mode, reply)
+            seen.append(f"{mode}→{reply['error']}")
+        return "; ".join(seen)
+    finally:
+        cleanup()
+
+
+def test_demo_fail_mode_ignored_without_demo_tools():
+    """fail_mode is a demo aid: without demo tools it must be ignored and a
+    normal preview must start."""
+    p = harness.Platform(demo=False)
+    try:
+        p.start()
+        pv = p.create(ttl=60, label="no-demo", fail_mode="error")
+        assert pv["state"] == "running", pv
+        harness.http("GET", pv["url"] + "healthz")
+        return "fail_mode ignored with demo tools disabled"
+    finally:
+        p.shutdown()
+
+
+def test_unknown_child_is_never_the_only_answer():
+    """READY for a pid the runner does not know must explain itself, and a
+    preview created right after a failed one must succeed."""
+    p = harness.Platform()
+    try:
+        p.start()
+        pv = p.create(ttl=60, label="crash-at-start", fail_mode="exit7")
+        assert "unknown child" not in pv["detail"], pv
+        # A later preview on a new port must still be created normally.
+        p.preview_until(pv["id"], lambda x: x["state"] == "exited",
+                        what="first failure reclaimed")
+        ok = p.create(ttl=60, label="after-failure")
+        assert ok["state"] == "running", ok
+        harness.http("GET", ok["url"] + "healthz")
+        return "failed start did not poison the next create"
+    finally:
+        p.shutdown()
+
+
 # ---------------------------------------------------------------------------
 # helpers
 # ---------------------------------------------------------------------------
@@ -397,6 +686,24 @@ TESTS = [
     ("no reuse before old exit confirmed",
      test_no_port_reused_before_old_exit_confirmed),
     ("busy range produces 409", test_start_failure_recycled),
+    ("startup error returned with the create request",
+     test_startup_error_shown_in_original_request),
+    ("silent startup exit reported as exit code",
+     test_startup_exit_code_shown_when_no_error_line),
+    ("startup signal reported when no error line",
+     test_startup_signal_shown_when_no_error_line),
+    ("start timeout reported and process reaped",
+     test_start_timeout_is_reported_and_reclaimed),
+    ("other previews created while one is starting",
+     test_other_previews_created_while_one_is_starting),
+    ("abandoned start result reaped and forgotten",
+     test_abandoned_start_result_is_reaped_and_forgotten),
+    ("early exit result collected after a delay",
+     test_early_exit_result_survives_collection_delay),
+    ("demo fail_mode ignored without demo tools",
+     test_demo_fail_mode_ignored_without_demo_tools),
+    ("no bare unknown child after a failed start",
+     test_unknown_child_is_never_the_only_answer),
 ]
 
 

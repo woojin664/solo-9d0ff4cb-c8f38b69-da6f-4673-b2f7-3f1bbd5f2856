@@ -31,6 +31,7 @@ CREATE TABLE IF NOT EXISTS previews (
                          ('starting','running','stopping','terminating','exited')),
     reason           TEXT NOT NULL DEFAULT '',
     detail           TEXT NOT NULL DEFAULT '',
+    start_error      TEXT NOT NULL DEFAULT '',
     stopping_at      REAL,
     sigterm_at       REAL,
     sigkill_at       REAL,
@@ -85,6 +86,7 @@ class Store:
         while True:
             try:
                 conn.executescript(SCHEMA)
+                self._migrate(conn)
                 conn.commit()
                 break
             except sqlite3.OperationalError:
@@ -92,6 +94,15 @@ class Store:
                     raise
                 time.sleep(0.2)
         self._local.conn = conn
+
+    @staticmethod
+    def _migrate(conn: sqlite3.Connection) -> None:
+        """Add columns introduced after a database volume was first created."""
+        columns = {r["name"] for r in conn.execute("PRAGMA table_info(previews)")}
+        if "start_error" not in columns:
+            conn.execute(
+                "ALTER TABLE previews ADD COLUMN start_error TEXT NOT NULL DEFAULT ''"
+            )
 
     def _connect(self) -> sqlite3.Connection:
         conn = sqlite3.connect(

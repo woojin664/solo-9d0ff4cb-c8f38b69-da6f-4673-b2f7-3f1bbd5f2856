@@ -6,9 +6,15 @@ outlives the web and manager processes, exactly like a real preview server.
 Behaviour that matters for the demo:
   * prints ``PREVIEW_READY <token> <pid>`` on stdout once it listens (the pid
     comes from inside the process, so there is no fork/exec race);
+  * prints ``PREVIEW_ERROR <token> <reason>`` and exits when it cannot bind;
   * has a hard ``--expires-at`` deadline and exits by itself when it passes;
   * carries ``--instance-id`` in its argv so the manager can recognise its own
-    listener again even after a restart.
+    listener again even after a restart;
+  * with ``--fail-mode`` (enabled by the runner only for demo tools) it can
+    fail or stall before becoming ready, to demo startup failures from the
+    page: ``error`` (print PREVIEW_ERROR and exit 3), ``exit7`` (exit 7 with
+    nothing on stdout), ``sigterm`` (die from SIGTERM), ``slow`` (sleep
+    ``--slow-seconds`` before listening).
 """
 import argparse
 import errno
@@ -141,10 +147,28 @@ def main(argv=None) -> int:
     parser.add_argument("--label", default="")
     parser.add_argument("--instance-id", default="")
     parser.add_argument("--bind", default="0.0.0.0")
+    parser.add_argument("--fail-mode", default="", choices=("", "error", "exit7",
+                                                            "sigterm", "slow"))
+    parser.add_argument("--slow-seconds", type=float, default=4.0)
     args = parser.parse_args(argv)
 
     started_at = time.time()
     expires_at = args.expires_at if args.expires_at > 0 else started_at + args.ttl
+
+    # Demo-only startup failures, so the page can show how a failed start is
+    # reported.  The runner only forwards --fail-mode when demo tools are on.
+    if args.fail_mode == "error":
+        print(f"PREVIEW_ERROR {args.token} demo startup error: the sample "
+              f"refused to start", flush=True)
+        return 3
+    if args.fail_mode == "exit7":
+        print("demo: exiting before listening, no error line", flush=True)
+        return 7
+    if args.fail_mode == "sigterm":
+        os.kill(os.getpid(), signal.SIGTERM)
+        return 128 + signal.SIGTERM
+    if args.fail_mode == "slow":
+        time.sleep(max(0.0, args.slow_seconds))
 
     # Bind before saying PREVIEW_READY so a lost bind race is reported to the
     # platform instead of looking like a healthy preview.

@@ -131,6 +131,16 @@ code{font-family:var(--mono);background:#0a1220;border:1px solid #1b2944;border-
           <button class="ghost small" data-ttl="900">15m</button>
           <button class="ghost small" data-ttl="3600">1h</button>
         </div>
+        <div class="row" style="margin-top:14px">
+          <label for="failMode" style="margin:0">启动样例（演示）</label>
+          <select id="failMode" style="max-width:230px">
+            <option value="">正常启动</option>
+            <option value="error">启动时报错后退出</option>
+            <option value="exit7">不报错、退出码 7</option>
+            <option value="sigterm">被 SIGTERM 终止</option>
+            <option value="slow">迟迟不就绪（超时）</option>
+          </select>
+        </div>
         <div class="row" style="margin-top:16px">
           <button id="createBtn">启动预览</button>
         </div>
@@ -257,6 +267,8 @@ function renderPreviews(st){
       : `<span class="url" style="color:#6f819e">（地址已释放端口 ${p.port}）</span>`;
     let detail = '';
     if(p.detail) detail = `<div class="detail${p.state==='exited'?' bad':''}">${esc(p.detail)}</div>`;
+    if(p.start_error && p.start_error !== p.detail)
+      detail += `<div class="detail bad">${esc(p.start_error)}</div>`;
     const liveCtl = p.state !== 'exited';
     let demo = '';
     if(st.demo_tools && p.state === 'running'){
@@ -390,11 +402,12 @@ $('#createBtn').addEventListener('click', async () => {
   btn.disabled = true; btn.textContent = '启动中…';
   try {
     const ttl = Number($('#ttl').value || 900);
+    const failMode = $('#failMode') ? $('#failMode').value : '';
     const data = await api('/api/previews', {method:'POST',
-      body: JSON.stringify({label: $('#label').value, ttl})});
+      body: JSON.stringify({label: $('#label').value, ttl, fail_mode: failMode})});
     const p = data.preview;
     if(p.state === 'running') toast(`预览 #${p.id} 已启动：${p.url}`);
-    else toast(`预览 #${p.id} 启动失败：${p.detail || p.reason}`, true);
+    else toast(`预览 #${p.id} 启动失败：${p.start_error || p.detail || p.reason}`, true);
     refresh();
   } catch(e) { toast(e.message, true); }
   btn.disabled = false; btn.textContent = '启动预览';

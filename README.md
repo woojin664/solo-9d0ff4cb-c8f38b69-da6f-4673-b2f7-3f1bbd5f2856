@@ -64,6 +64,14 @@ PREVIEW_PUBLIC_HOST=ci-box.internal docker compose up --build -d
    管理进程确认原实例已退出，但发现端口被别的进程占用，于是把原预览标为已退出、
    **保留新占用者**、继续持有该端口不再分配（事件 `port-taken`）；外部进程退出后，
    下一次巡检确认端口空闲才释放预留（点“释放外部占用”可以模拟它退出）。
+6. **启动失败**（本次修复）：左侧“启动样例（演示）”可选四种在就绪前退出/卡住的
+   样例——启动时报错后退出、不报错退出码 7、被 SIGTERM 终止、迟迟不就绪。
+   点“启动预览”后，**原请求本身**就会返回这次失败的原因：样例写了
+   `PREVIEW_ERROR` 就显示它写的内容；什么都没写就显示实际退出码或终止信号；
+   超时则显示超时。即使进程早已退出，也不会再得到 `unknown child`。卡片上会一直
+   保留这条 `start failed: ...`，管理进程随后确认退出并释放端口。等这个样例就绪
+   期间，其他预览照常可以创建；网页请求放弃等待后，runner 仍会及时回收进程并清掉
+   没人取走的结果。
 
 ## API（页面使用的就是这些）
 
@@ -71,7 +79,7 @@ PREVIEW_PUBLIC_HOST=ci-box.internal docker compose up --build -d
 | --- | --- | --- |
 | `GET` | `/api/state` | 预览列表、管理进程/runner 心跳、端口预留数 |
 | `GET` | `/api/events` | 最近 60 条事件 |
-| `POST` | `/api/previews` | `{"label": "...", "ttl": 900}` 启动预览 |
+| `POST` | `/api/previews` | `{"label": "...", "ttl": 900}` 启动预览；演示模式下可加 `"fail_mode": "error"\|"exit7"\|"sigterm"\|"slow"` |
 | `POST` | `/api/previews/{id}/stop` | 手动回收（由管理进程执行） |
 | `POST` | `/api/demo/restart-manager` | 重启管理进程（需开启演示工具） |
 | `POST` | `/api/demo/steal-port` | 让外部进程抢占某端口（演示用） |
@@ -79,7 +87,7 @@ PREVIEW_PUBLIC_HOST=ci-box.internal docker compose up --build -d
 | `POST` | `/api/previews/{id}/crash` | 外部杀死预览进程（演示用） |
 
 演示工具由 `PREVIEW_ENABLE_DEMO_TOOLS=1` 控制（compose 默认开启），
-不设置时页面不会显示这些按钮，也不会注册对应路由。
+不设置时页面不会显示这些按钮或选项，`fail_mode` 也会被忽略、对应路由不会注册。
 
 ## 设计要点
 
@@ -99,6 +107,16 @@ PREVIEW_PUBLIC_HOST=ci-box.internal docker compose up --build -d
   `reap_owner`，即使两个管理进程短暂并存也不会重复发信号或提前释放端口。
 * **心跳**：`manager` 与 `runner` 每 2s 写心跳，页面据此显示在线/离线；
   `supervisor` 还会在 `manager` 意外退出时自动拉起。
+* **启动结果要活到被取走为止**：runner 为每个子进程起一个 watcher 线程，读走它的
+  stdout，并在进程退出后继续保留“就绪 / 报错 / 退出码或信号”这份结果。这样即使
+  样例在 `READY` 到达前就已退出，同一个创建请求仍能拿到它写下的报错；没写报错时
+  显示真实退出码或终止信号。结果在 `START_RESULT_TTL_SECONDS`（默认比网页等待
+  时限多 30s）内可取，被取走、网页放弃（`FORGET`）或超时后即清掉。
+* **退出状态不被抢走**：runner 不再用 `waitpid(-1)` 收尸，只用 `Popen.poll()`
+  针对具体 pid 等待，因此不会吞掉另一个线程正要读取的退出状态；watcher 线程
+  独立于网页请求，网页放弃等待后进程照样被及时回收。
+* **一个样例就绪不挡别人**：`READY` 在自己请求的处理线程里等，accept 循环和
+  其他预览的启动不受影响。
 
 ## 自测
 
@@ -110,7 +128,12 @@ python3 -I tests/selftest.py
 HTTP API 验证：启动/打开/手动回收、到期回收、管理进程重启（有效预览地址/到期
 时间/pid 不变）、重启期间到期后补收、管理进程被 SIGKILL 自动恢复、预览崩溃后
 确认退出并释放端口、端口被抢占时保留新占用者并且不再分配、端口空闲后才复用、
-无空闲端口时返回 409。当前 10/10 通过。
+无空闲端口时返回 409。另外覆盖本次修复：启动报错随原创建请求返回并保留、无报错
+时显示退出码/终止信号、迟迟不就绪超时后进程仍被回收、等待一个样例时其他预览
+照常创建、进程先退出再取结果（`unknown child` 的精确时序）、网页放弃等待后
+仍回收并清掉结果、一次失败不影响下一次创建、关闭演示工具时 `fail_mode` 被忽略。
+当前 21/21 通过。
 
 > 沙箱里没有 Docker，因此镜像没有实际构建过；`selftest.py` 运行的是与镜像内
-> 完全相同的入口 `python -I /app/supervisor.py` 和同样的进程拓扑。
+> 完全相同的入口 `python -I /app/supervisor.py` 和同样的进程拓扑。`docker-compose.yml`
+> 已用 YAML 解析器校验（并修正了此前 healthcheck 处的缩进错误）。

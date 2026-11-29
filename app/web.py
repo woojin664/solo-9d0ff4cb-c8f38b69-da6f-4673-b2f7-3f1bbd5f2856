@@ -59,9 +59,11 @@ def runner_call(cmd: str, *args, timeout: float = 20.0):
 _ARG_NAMES = {
     "PING": (),
     "READY": ("pid",),
+    "FORGET": ("pid",),
     "KILL": ("pid",),
 }
-_START_FIELDS = ("port", "token", "expires_at", "ttl", "label", "instance_id")
+_START_FIELDS = ("port", "token", "expires_at", "ttl", "label", "instance_id",
+                 "fail_mode")
 _URL_RE = re.compile(r"https?://")
 
 
@@ -136,10 +138,12 @@ def reserve_port(store: Store):
 # Preview operations used by the HTTP layer
 # ---------------------------------------------------------------------------
 
-def create_preview(store: Store, label: str, ttl: int):
+def create_preview(store: Store, label: str, ttl: int, fail_mode: str = ""):
     label = (label or "").strip()[:80]
     ttl = max(config.MIN_TTL_SECONDS, min(ttl or config.DEFAULT_TTL_SECONDS,
                                           config.MAX_TTL_SECONDS))
+    if not config.ENABLE_DEMO_TOOLS or fail_mode not in config.DEMO_START_MODES:
+        fail_mode = ""
     port, preview_id = reserve_port(store)
     token = os.urandom(6).hex()
     anchor = now()
@@ -155,7 +159,7 @@ def create_preview(store: Store, label: str, ttl: int):
     try:
         reply = runner_call(
             "START", port, token, f"{expires_at:.3f}", str(ttl), label or "-",
-            preview_id,
+            preview_id, fail_mode,
         )
     except RunnerError as exc:
         _abort_start(store, preview_id, str(exc))
@@ -179,14 +183,16 @@ def create_preview(store: Store, label: str, ttl: int):
         ready = runner_call("READY", spawn_pid, timeout=config.RUNNER_START_TIMEOUT_SECONDS + 10)
     except RunnerError as exc:
         ready = {"ok": False, "error": str(exc)}
+        # Stop waiting: tell the runner to drop a result nobody will collect.
+        try:
+            runner_call("FORGET", spawn_pid, timeout=2)
+        except RunnerError:
+            pass
 
     with store.write() as c:
         fresh = c.execute("SELECT * FROM previews WHERE id = ?", (preview_id,)).fetchone()
         if ready.get("ok"):
-            if fresh["state"] != "starting":
-                # The manager already started reclaiming (e.g. short TTL).
-                pass
-            else:
+            if fresh["state"] == "starting":
                 c.execute(
                     "UPDATE previews SET pid = ?, pid_start = ?, state = 'running', "
                     "detail = '', updated_at = ? WHERE id = ? AND state = 'starting'",
@@ -196,27 +202,43 @@ def create_preview(store: Store, label: str, ttl: int):
                 _event(c, "created", preview_id,
                        f"预览 #{preview_id} 已启动：端口 {port}，"
                        f"到期 {fmt_ts(expires_at, with_date=True)}")
+            # else: the manager already started reclaiming (e.g. short TTL).
         else:
-            error = ready.get("error", "did not become ready")
+            error = ready.get("error") or "did not become ready"
+            detail = f"start failed: {error}"
+            exit_info = ready.get("exit")
+            if exit_info and exit_info != error:
+                detail += f" ({exit_info})"
+            # Keep the error on the row even if the manager has already moved
+            # the preview on; the page shows it after the detail is replaced.
+            c.execute(
+                "UPDATE previews SET start_error = CASE WHEN start_error = '' "
+                "THEN ? ELSE start_error END, updated_at = ? WHERE id = ?",
+                (detail, now(), preview_id),
+            )
             if fresh["state"] == "starting":
                 c.execute(
                     "UPDATE previews SET state = 'stopping', reason = 'start-failed', "
                     "detail = ?, stopping_at = ?, pid = COALESCE(pid, ?), "
                     "updated_at = ? WHERE id = ?",
-                    (f"start failed: {error}", now(), spawn_pid, now(), preview_id),
+                    (detail, now(), spawn_pid, now(), preview_id),
                 )
-                _event(c, "start-failed", preview_id,
-                       f"预览 #{preview_id} 启动失败（端口 {port}）：{error}，交由管理进程回收")
+            _event(c, "start-failed", preview_id,
+                   f"预览 #{preview_id} 启动失败（端口 {port}）：{error}"
+                   + (f"；{exit_info}" if exit_info and exit_info != error else "")
+                   + "，交由管理进程回收")
     return store.preview(preview_id)
 
 
 def _abort_start(store: Store, preview_id: int, error: str):
+    detail = f"start failed: {error}"
     with store.write() as c:
         c.execute(
             "UPDATE previews SET state = 'stopping', reason = 'start-failed', "
-            "detail = ?, stopping_at = ?, updated_at = ? "
+            "detail = ?, start_error = CASE WHEN start_error = '' THEN ? "
+            "ELSE start_error END, stopping_at = ?, updated_at = ? "
             "WHERE id = ? AND state = 'starting'",
-            (f"start failed: {error}", now(), now(), preview_id),
+            (detail, detail, now(), now(), preview_id),
         )
         _event(c, "start-failed", preview_id,
                f"预览 #{preview_id} 启动失败：{error}")
@@ -297,6 +319,7 @@ def preview_view(store: Store, row, listeners=None):
         "state": row["state"],
         "reason": row["reason"],
         "detail": row["detail"],
+        "start_error": row["start_error"] or "",
         "url": url,
         "alive": alive,
         "listening": listening,
@@ -417,8 +440,9 @@ class Handler(BaseHTTPRequestHandler):
             except (TypeError, ValueError):
                 ttl = config.DEFAULT_TTL_SECONDS
             label = body.get("label") or ""
+            fail_mode = str(body.get("fail_mode") or "")
             try:
-                row = create_preview(self.store, label, ttl)
+                row = create_preview(self.store, label, ttl, fail_mode)
             except AllocationError as exc:
                 self._json({"error": str(exc)}, 409)
                 return

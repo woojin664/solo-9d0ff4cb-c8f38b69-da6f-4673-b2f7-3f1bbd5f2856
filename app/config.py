@@ -51,6 +51,22 @@ PORT_CONFIRM_CHECKS = _int("PREVIEW_PORT_CONFIRM_CHECKS", 2)
 START_CONFIRM_TIMEOUT_SECONDS = _int("PREVIEW_START_CONFIRM_TIMEOUT", 12)
 # How long the runner waits for a child to report readiness.
 RUNNER_START_TIMEOUT_SECONDS = _int("PREVIEW_RUNNER_START_TIMEOUT", 10)
+# How long the runner keeps the early-start result (error line / exit status)
+# of a child that exited before anybody collected it.  It must comfortably
+# outlive the caller's wait deadline so a collect that is still waiting always
+# finds the result; after this the record (and any output) is dropped.
+START_RESULT_TTL_SECONDS = _int(
+    "PREVIEW_START_RESULT_TTL", RUNNER_START_TIMEOUT_SECONDS + 30
+)
+# Upper bound on remembered start results, so a caller that starts children and
+# never collects them cannot grow the runner without limit.
+MAX_START_RESULTS = _int("PREVIEW_MAX_START_RESULTS", 256)
+
+# Demo-only startup behaviours for the sample preview.  Passed through the
+# runner only when PREVIEW_ENABLE_DEMO_TOOLS=1.  A "slow" sample sleeps at
+# least DEMO_SLOW_SECONDS, and never less than the runner's readiness timeout.
+DEMO_START_MODES = ("error", "exit7", "sigterm", "slow")
+DEMO_SLOW_SECONDS = _int("PREVIEW_DEMO_SLOW", 4)
 
 # How many candidate ports the web process tries when a race loses a port.
 ALLOCATE_ATTEMPTS = _int("PREVIEW_ALLOCATE_ATTEMPTS", 8)

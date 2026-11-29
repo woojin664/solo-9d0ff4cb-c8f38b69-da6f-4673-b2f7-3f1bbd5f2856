@@ -105,6 +105,9 @@ class Platform:
             "PREVIEW_STOP_GRACE": "2",
             "PREVIEW_PORT_CONFIRM_DELAY": "1",
             "PREVIEW_REAP_LEASE": "4",
+            "PREVIEW_RUNNER_START_TIMEOUT": "4",
+            "PREVIEW_START_RESULT_TTL": "8",
+            "PREVIEW_DEMO_SLOW": "20",
             "PYTHONUNBUFFERED": "1",
         })
         env.update(self.env_extra)
@@ -145,9 +148,12 @@ class Platform:
                 return p
         return None
 
-    def create(self, ttl=60, label="test"):
+    def create(self, ttl=60, label="test", fail_mode=None):
+        body = {"ttl": ttl, "label": label}
+        if fail_mode:
+            body["fail_mode"] = fail_mode
         status, body = http("POST", self.base + "/api/previews",
-                            {"ttl": ttl, "label": label}, timeout=30)
+                            body, timeout=60)
         if status != 201:
             raise AssertionError(f"create failed {status}: {body}")
         return body["preview"]
